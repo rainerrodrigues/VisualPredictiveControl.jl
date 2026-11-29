@@ -9,6 +9,8 @@ const x_hover = quad_state(SVector(0.0, 0.0, 1.0))
 
 # measured inside a compiled function, so the result isn't boxed by the testset
 rk4_allocations(x) = @allocated rk4(x, hover_input(quad), quad, 0.01)
+solve_allocations(s, x) = @allocated solve!(s, x)
+control_allocations(c, x) = @allocated control!(c, x)
 
 @testset "VisualPredictiveControl" begin
 
@@ -65,6 +67,12 @@ end
     h = 1e-6
     sp, _, _ = project(rk4(x, hover_input(quad), quad, h), pf, cam)
     sm, _, _ = project(rk4(x, hover_input(quad), quad, -h), pf, cam)
+    @test sd ≈ (sp - sm) / 2h rtol = 1e-6
+    # … and for a moving target
+    vf = SVector(0.3, -0.5, 0.2)
+    s, sd, _ = project(x, pf, cam, vf)
+    sp, _, _ = project(rk4(x, hover_input(quad), quad, h), pf + h * vf, cam, vf)
+    sm, _, _ = project(rk4(x, hover_input(quad), quad, -h), pf - h * vf, cam, vf)
     @test sd ≈ (sp - sm) / 2h rtol = 1e-6
 end
 
@@ -222,6 +230,78 @@ end
     g = parameter_gradient(build, θ, x0, U)
     gfd = [(cost(U, build(θ + h * e), x0) - cost(U, build(θ - h * e), x0)) / 2h for e in ([1.0, 0], [0, 1.0])]
     @test g ≈ gfd rtol = 1e-5
+end
+
+@testset "structured solver" begin
+    # The Riccati step must equal the dense Gauss–Newton step (JᵀJ)⁻¹Jᵀr and the
+    # adjoint gradient must equal Jᵀr — with a moving target and wind in the model.
+    x0 = quad_state(SVector(0.0, 0.1, 1.0), SVector(0.3, 0, 0), quat_from_yaw(0.1))
+    p = VPCProblem(quad, cam; target=SVector(6.0, 0, 1), goal=SVector(2.0, 3, 1.5), horizon=12,
+                   target_velocity=SVector(0.2, -0.1, 0.0), ext_accel=SVector(-0.5, 0.3, 0.0))
+    s = VPCSolver(p)
+    U = hover_rotor_thrust(quad) .+ 0.3 .* sin.(1:48)
+    s.U .= U
+    VPC = VisualPredictiveControl
+    @test VPC._linearize!(s, p, x0) ≈ cost(U, p, x0)
+    @test VPC._backward!(s, p, 0.0; gradient=true)
+    VPC._forward!(s, p.horizon, -Inf, Inf)
+    f(U) = residuals!(similar(U, num_residuals(p)), U, p, x0)
+    J = ForwardDiff.jacobian(f, U); r = f(U)
+    @test s.g ≈ J' * r rtol = 1e-10
+    @test s.Ut - U ≈ -((J' * J) \ (J' * r)) rtol = 1e-8
+    @test s.X[end] ≈ rollout(p, x0, U)[end]
+
+    # solve! allocates nothing; control! only its safety report
+    s = VPCSolver(prob0)
+    solve_allocations(s, x_hover); warm_start!(s)
+    @test solve_allocations(s, x_hover) == 0
+    ctrl = VPCController(prob0)
+    control_allocations(ctrl, x_hover)
+    @test control_allocations(ctrl, x_hover) < 2000
+    @test first_control(ctrl.solver) ≈ plan_controls(ctrl.solver)[1]
+
+    # time budget bounds the work per call
+    s = VPCSolver(prob0; options=SolverOptions(max_iters=50, time_budget=0.0))
+    @test solve!(s, x_hover).iterations == 1
+end
+
+@testset "moving target & disturbance observer" begin
+    x0 = quad_state(SVector(0.0, 0.0, 1.0))
+    # a target crossing the view at 1 m/s while the vehicle holds position
+    pm = VPCProblem(quad, cam; target=SVector(6.0, -2.0, 1.0), target_velocity=SVector(0.0, 1.0, 0.0),
+                    goal=SVector(0.0, 0.0, 1.0), horizon=20)
+    @test target_position(pm, 2.0) ≈ SVector(6.0, 0.0, 1.0)
+    ctrl = VPCController(pm)
+    aware = tracking_metrics(pm, simulate(ctrl, x0; duration=4.0))
+    @test VisualPredictiveControl.problem(ctrl) === pm               # simulate restores the problem
+    pb = remake(pm; weights=VPCWeights(vis=1e-6, blur=1e-6))
+    blind = tracking_metrics(pb, simulate(VPCController(pb), x0; duration=4.0))
+    @test aware.mean_pixel_error < 0.3blind.mean_pixel_error
+    @test aware.safe_fraction == 1 && aware.min_margin_px > pm.fov_margin_px
+
+    # steady wind: the observer recovers it and removes the position offset
+    p = remake(prob0; horizon=20)
+    wind = (t, x) -> t < 2 ? SVector(0.0, 0.0, 0.0) : SVector(-1.0, 0.5, 0.0)
+    plain = tracking_metrics(p, simulate(VPCController(p), x0; duration=6.0, disturbance=wind))
+    log = simulate(VPCController(p), x0; duration=6.0, disturbance=wind, observer=DisturbanceObserver())
+    obs = tracking_metrics(p, log)
+    @test plain.final_goal_error > 0.2
+    @test obs.final_goal_error < 0.02
+    @test log.disturbance_estimate[end] ≈ SVector(-1.0, 0.5, 0.0) atol = 0.02
+    # with noise, spikes, the filter and the observer together, on several seeds
+    kw = (; duration=6.0, σ_p=0.005, σ_v=0.01, σ_ω=0.01, outlier_prob=0.03, outlier_scale=1.5, disturbance=wind)
+    for seed in 1:3
+        l = simulate(VPCController(p), x0; kw..., rng=MersenneTwister(seed),
+                     filter=HampelFilter(9; min_scale=0.02), observer=DisturbanceObserver())
+        m = tracking_metrics(p, l)
+        @test m.final_goal_error < 0.05
+        @test m.safe_fraction == 1
+    end
+
+    o = DisturbanceObserver(gain=0.5, limit=1.0)
+    @test update!(o, SVector(1.0, 0, 0), SVector(0.0, 0, 0), 0.1) ≈ SVector(1.0, 0, 0)   # clipped at limit
+    @test reset_observer!(o).estimate == SVector(0.0, 0.0, 0.0)
+    @test_throws ArgumentError DisturbanceObserver(gain=0.0)
 end
 
 @testset "SpatialRender extension" begin

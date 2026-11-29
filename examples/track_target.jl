@@ -46,6 +46,25 @@ for (name, filt) in (("raw", nothing), ("Hampel-gated", :hampel))
             join((@sprintf("%.2f", e) for e in errs), " "), 100sum(safe) / length(safe))
 end
 
+# Offset-free tracking: estimate the wind and feed it into the model.
+println("\nSteady wind (−1.0, 0.5, 0) m/s² after 2 s, 6 s flight")
+for (name, obs) in (("no observer", nothing), ("observer", DisturbanceObserver()))
+    log = simulate(VPCController(base), x0; duration=6.0, disturbance=wind, observer=obs)
+    m = tracking_metrics(base, log)
+    @printf("  %-12s goal error %.3f m   wind estimate %s\n", name, m.final_goal_error,
+            string(round.(log.disturbance_estimate[end]; digits=2)))
+end
+
+# A target crossing the view at 1 m/s while the vehicle holds its position.
+println("\nMoving target (1 m/s across the view), vehicle holding position")
+moving = VPCProblem(quad, cam; target=SVector(6.0, -2.0, 1.0), target_velocity=SVector(0.0, 1.0, 0.0),
+                    goal=SVector(0.0, 0.0, 1.0), horizon=20)
+for (name, w) in (("no perception terms", VPCWeights(vis=1e-6, blur=1e-6)), ("VPC", VPCWeights()))
+    prob = remake(moving; weights=w)
+    m = tracking_metrics(prob, simulate(VPCController(prob), x0; duration=4.0))
+    @printf("  %-20s mean error %5.1f px   max error %5.1f px\n", name, m.mean_pixel_error, m.max_pixel_error)
+end
+
 # Safety check of one plan
 ctrl = VPCController(base)
 u, info = control!(ctrl, x0)

@@ -50,12 +50,20 @@ Roll the body inputs `us` (or rotor thrusts `U`) out from `x0` and check the
 hard invariants: rotor thrusts within saturation (recovered through the
 inverse allocation, so any controller's output can be checked), target inside
 the image with `prob.fov_margin_px` to spare and in front of the camera at
-every predicted state.
+every predicted state. The rollout uses the problem's `ext_accel` and the
+target's motion (`target_velocity`).
 """
-verify_trajectory(prob::VPCProblem, x0::StaticVector{13}, U::AbstractVector{<:Real}; kw...) =
-    verify_trajectory(prob, x0, controls(prob, U); kw...)
+function verify_trajectory(prob::VPCProblem, x0::StaticVector{13}, U::AbstractVector{<:Real}; tol=1e-9)
+    A = allocation_matrix(prob.quad)
+    return _verify(k -> A * _rotors(U, k), length(U) ÷ 4, prob, x0, tol)
+end
 
-function verify_trajectory(prob::VPCProblem, x0::StaticVector{13}, us::AbstractVector{<:StaticVector{4}}; tol=1e-9)
+verify_trajectory(prob::VPCProblem, x0::StaticVector{13}, us::AbstractVector{<:StaticVector{4}}; tol=1e-9) =
+    _verify(k -> SVector{4, Float64}(us[k]), length(us), prob, x0, tol)
+
+# Rolls the model out (with the problem's wind estimate and moving target) and
+# checks every stage. Allocates only the (usually empty) message vector.
+function _verify(input::F, n::Int, prob::VPCProblem, x0::StaticVector{13}, tol) where {F}
     q, cam = prob.quad, prob.cam
     msgs = String[]
     rotor_ok = fov_ok = depth_ok = finite_ok = true
@@ -63,33 +71,34 @@ function verify_trajectory(prob::VPCProblem, x0::StaticVector{13}, us::AbstractV
     fmin, fmax = Inf, -Inf
     margin = Inf
     x = SVector{13, Float64}(x0)
-    flag!(k) = (first_bad == 0 && (first_bad = k))
-    for (k, u) in enumerate(us)
-        f = rotor_thrusts(SVector{4, Float64}(u), q)
+    for k in 1:n
+        u = input(k)
+        f = rotor_thrusts(u, q)
         fmin = min(fmin, minimum(f)); fmax = max(fmax, maximum(f))
         if any(fi -> fi < q.rotor_min - tol || fi > q.rotor_max + tol, f)
-            rotor_ok = false; flag!(k)
+            rotor_ok = false; first_bad == 0 && (first_bad = k)
             push!(msgs, @sprintf("stage %d: rotor thrusts %s outside [%.3f, %.3f] N", k,
                                  string(round.(f; digits=3)), q.rotor_min, q.rotor_max))
         end
-        x = rk4(x, u, q, prob.dt)
+        x = rk4(x, u, q, prob.dt, prob.ext_accel)
         if !all(isfinite, x) || !all(isfinite, u)
-            finite_ok = false; flag!(k)
+            finite_ok = false; first_bad == 0 && (first_bad = k)
             push!(msgs, "stage $k: non-finite state or input")
             break
         end
-        s, _, z = project(x, prob.target, cam; min_depth=prob.min_depth)
+        s, _, z = project(x, target_position(prob, k * prob.dt), cam, prob.target_velocity;
+                          min_depth=prob.min_depth)
         if z < prob.min_depth
-            depth_ok = false; flag!(k)
+            depth_ok = false; first_bad == 0 && (first_bad = k)
             push!(msgs, @sprintf("stage %d: target depth %.3f m < %.3f m", k, z, prob.min_depth))
-            margin = min(margin, -Inf)
+            margin = -Inf
             continue
         end
         px = to_pixels(cam, s)
         mk = min(px[1], cam.width - px[1], px[2], cam.height - px[2])
         margin = min(margin, mk)
         if mk < prob.fov_margin_px
-            fov_ok = false; flag!(k)
+            fov_ok = false; first_bad == 0 && (first_bad = k)
             push!(msgs, @sprintf("stage %d: target at (%.1f, %.1f) px, %.1f px from border (< %.1f)", k,
                                  px[1], px[2], mk, prob.fov_margin_px))
         end

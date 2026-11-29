@@ -50,31 +50,33 @@ to_pixels(c::PinholeCamera, s::StaticVector{2}) = SVector(c.fx * s[1] + c.cx, c.
 to_normalized(c::PinholeCamera, px::AbstractVector) = SVector((px[1] - c.cx) / c.fx, (px[2] - c.cy) / c.fy)
 
 """
-    camera_point(x, p_target, cam) -> (p_C, ṗ_C)
+    camera_point(x, p_target, cam, v_target=0) -> (p_C, ṗ_C)
 
-Target position in the optical frame and its time derivative for a static
-world point, given the vehicle state `x`:
+Target position in the optical frame and its time derivative for a world
+point moving with velocity `v_target`, given the vehicle state `x`:
 
-    p_B = R_BW (p_f − p),  ṗ_B = −ω × p_B − R_BW v,
+    p_B = R_BW (p_f − p),  ṗ_B = −ω × p_B + R_BW (v_f − v),
     p_C = R_CB (p_B − p_BC),  ṗ_C = R_CB ṗ_B.
 """
-@inline function camera_point(x::StaticVector{13}, pf::StaticVector{3}, cam::PinholeCamera)
+@inline function camera_point(x::StaticVector{13}, pf::StaticVector{3}, cam::PinholeCamera,
+                              vf::StaticVector{3}=SVector(0.0, 0.0, 0.0))
     R_WB = quat_to_rotmat(attitude(x))
     pB = R_WB' * (pf - position(x))
-    pBd = -cross(body_rates(x), pB) - R_WB' * velocity(x)
+    pBd = -cross(body_rates(x), pB) + R_WB' * (vf - velocity(x))
     return cam.R_CB * (pB - cam.p_BC), cam.R_CB * pBd
 end
 
 """
-    project(x, p_target, cam; min_depth=1e-3) -> (s, ṡ, depth)
+    project(x, p_target, cam, v_target=0; min_depth=1e-3) -> (s, ṡ, depth)
 
 Normalised image coordinates `s = [x_C/z_C, y_C/z_C]` of the target, their
 analytic time derivative `ṡ` (the image-plane velocity that causes motion
 blur) and the optical depth `z_C`. The depth used for division is clamped at
 `min_depth` so the map stays finite when the target is behind the camera.
 """
-@inline function project(x::StaticVector{13}, pf::StaticVector{3}, cam::PinholeCamera; min_depth=1e-3)
-    pC, pCd = camera_point(x, pf, cam)
+@inline function project(x::StaticVector{13}, pf::StaticVector{3}, cam::PinholeCamera,
+                         vf::StaticVector{3}=SVector(0.0, 0.0, 0.0); min_depth=1e-3)
+    pC, pCd = camera_point(x, pf, cam, vf)
     z = pC[3]
     zs = max(z, oftype(z, min_depth))
     s = SVector(pC[1] / zs, pC[2] / zs)

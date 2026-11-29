@@ -23,9 +23,11 @@ include("problem.jl")
 include("solver.jl")
 include("verify.jl")
 include("filter.jl")
+include("observer.jl")
 include("closedloop.jl")
 include("sensitivity.jl")
 include("extensions.jl")
+include("precompile.jl")
 
 # quaternions & state
 export quat_mul, quat_to_rotmat, quat_from_axis_angle, quat_from_yaw,
@@ -36,12 +38,13 @@ export QuadrotorParams, allocation_matrix, rotor_thrusts, hover_rotor_thrust, ho
 # camera
 export PinholeCamera, camera_point, project, to_pixels, to_normalized, field_of_view
 # problem & solver
-export VPCWeights, VPCProblem, residuals!, cost, rollout, controls, num_residuals,
-       remake, SolverOptions, VPCSolver, solve!, warm_start!, plan_controls, set_problem!
+export VPCWeights, VPCProblem, residuals!, stage_residual, step_model, cost, rollout, controls, num_residuals,
+       target_position, remake, SolverOptions, VPCSolver, solve!, warm_start!, plan_controls, first_control,
+       set_problem!
 # safety
 export SafetyReport, verify_trajectory
 # telemetry hygiene
-export HampelFilter, update!, reset_filter!
+export HampelFilter, update!, reset_filter!, DisturbanceObserver, reset_observer!
 # closed loop
 export VPCController, control!, simulate, tracking_metrics
 # differentiable MPC
