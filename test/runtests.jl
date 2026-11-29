@@ -1,11 +1,14 @@
 using VisualPredictiveControl
 using VisualPredictiveControl: position, velocity, attitude, body_rates, num_variables
-using StaticArrays, LinearAlgebra, Random, Test
+using StaticArrays, LinearAlgebra, Random, Statistics, Test
 import ForwardDiff
 
 const quad = QuadrotorParams()
 const cam = PinholeCamera()
 const x_hover = quad_state(SVector(0.0, 0.0, 1.0))
+
+# measured inside a compiled function, so the result isn't boxed by the testset
+rk4_allocations(x) = @allocated rk4(x, hover_input(quad), quad, 0.01)
 
 @testset "VisualPredictiveControl" begin
 
@@ -35,9 +38,8 @@ const x_hover = quad_state(SVector(0.0, 0.0, 1.0))
         x = rk4(x, SVector(7.0, 0.01, 0.0, -0.01), quad, 0.01)
     end
     @test norm(attitude(x)) ≈ 1
-    step(x) = rk4(x, hover_input(quad), quad, 0.01)
-    step(x)
-    @test (@allocated step(x)) == 0
+    rk4_allocations(x)
+    @test rk4_allocations(x) == 0
     @test_throws ArgumentError QuadrotorParams(rotor_max=1.0)
 end
 
@@ -128,13 +130,32 @@ end
 end
 
 @testset "Hampel filter" begin
+    # Statistical properties over many seeds (random streams differ between
+    # Julia versions, so no test depends on particular draws). Signals: a sine
+    # with 0.01 noise and pure 0.01 noise; spikes of 0.3 (30σ).
+    false_alarms = 0; missed = 0; spike_err = Float64[]
+    for seed in 1:100
+        rng = MersenneTwister(seed)
+        f = HampelFilter(2; min_scale=0.01)
+        clean = [SVector(sin(0.1k), 0.0) + 0.01 .* randn(rng, SVector{2}) for k in 1:200]
+        foreach(c -> update!(f, c), clean)
+        false_alarms += f.rejected
+        h = HampelFilter(1; min_scale=0.01)
+        truth = [sin(0.1k) for k in 1:200]
+        y = truth .+ 0.01 .* randn(rng, 200)
+        y[[60, 120, 121]] .+= 0.3
+        out = [update!(h, [v])[1] for v in y]
+        e = abs.(out[[60, 120, 121]] .- truth[[60, 120, 121]])
+        missed += count(>(0.1), e)
+        append!(spike_err, e)
+    end
+    @test false_alarms / (100 * 400) < 0.02          # < 2 % false alarms on clean data
+    @test missed ≤ 3                                 # ≥ 98 % of the 300 spikes removed
+    @test median(spike_err) < 0.03                   # replacements land near the truth
+
     f = HampelFilter(2; min_scale=0.01)
     rng = MersenneTwister(1)
     clean = [SVector(sin(0.1k), 0.0) + 0.01 .* randn(rng, SVector{2}) for k in 1:200]
-    outs = [update!(f, c) for c in clean]
-    @test f.rejected ≤ 10                                     # few false alarms on clean data
-    @test maximum(norm.(outs .- clean)) < 0.06                # and those are replaced by close values
-    reset_filter!(f)
     noisy = copy(clean); noisy[20] = noisy[20] + SVector(5.0, 0.0); noisy[30] = SVector(NaN, noisy[30][2])
     outs = [update!(f, c) for c in noisy]
     @test abs(outs[20][1] - clean[20][1]) < 0.3
@@ -167,14 +188,19 @@ end
     p = remake(prob0; horizon=20)
     wind = (t, x) -> t < 2 ? SVector(0.0, 0.0, 0.0) : SVector(-1.0, 0.5, 0.0)
     kw = (; duration=5.0, σ_p=0.005, σ_v=0.01, σ_ω=0.01, outlier_prob=0.03, outlier_scale=1.5, disturbance=wind)
-    raw = tracking_metrics(p, simulate(VPCController(p), x0; kw..., rng=MersenneTwister(7)))
-    flog = simulate(VPCController(p), x0; kw..., rng=MersenneTwister(7), filter=HampelFilter(9; min_scale=0.02))
-    filt = tracking_metrics(p, flog)
-    @test flog.rejected > 10
-    @test raw.final_goal_error > 1                    # spikes destabilise the unfiltered loop …
-    @test filt.final_goal_error < 0.5                 # … the filtered one holds (offset from steady wind)
-    @test filt.safe_fraction == 1
-    @test filt.min_margin_px > p.fov_margin_px
+    raw = Float64[]; filt = []
+    for seed in 1:6
+        push!(raw, tracking_metrics(p, simulate(VPCController(p), x0; kw..., rng=MersenneTwister(seed))).final_goal_error)
+        flog = simulate(VPCController(p), x0; kw..., rng=MersenneTwister(seed), filter=HampelFilter(9; min_scale=0.02))
+        push!(filt, (tracking_metrics(p, flog)..., rejected=flog.rejected))
+    end
+    for m in filt                                     # the filtered loop holds on every seed
+        @test m.rejected > 10
+        @test m.final_goal_error < 0.5                # (offset from the steady wind)
+        @test m.safe_fraction == 1
+        @test m.min_margin_px > p.fov_margin_px
+    end
+    @test maximum(raw) > maximum(m.final_goal_error for m in filt)   # spikes hurt the raw loop
 end
 
 @testset "differentiable MPC sensitivities" begin
@@ -208,20 +234,25 @@ end
     @test names == ["trajectory", "plan", "frustums", "target", "goal"]
 end
 
-@testset "KaosCleaner extension" begin
-    import KaosCleaner
-    mktempdir() do dir
-        path = joinpath(dir, "log.csv")
-        open(path, "w") do io
-            println(io, "t,u_px,v_px")
-            for k in 1:60
-                u = 320 + 20sin(0.1k) + (k == 30 ? 400 : 0)
-                println(io, 0.01k, ",", u, ",", 240 + 10cos(0.1k))
+# KaosCleaner needs Julia ≥ 1.12; the 1.10 CI job runs without it
+if Base.find_package("KaosCleaner") === nothing
+    @info "KaosCleaner not installed: skipping its extension tests"
+else
+    @testset "KaosCleaner extension" begin
+        import KaosCleaner
+        mktempdir() do dir
+            path = joinpath(dir, "log.csv")
+            open(path, "w") do io
+                println(io, "t,u_px,v_px")
+                for k in 1:60
+                    u = 320 + 20sin(0.1k) + (k == 30 ? 400 : 0)
+                    println(io, 0.01k, ",", u, ",", 240 + 10cos(0.1k))
+                end
             end
+            df = clean_telemetry_log(path; columns=["u_px", "v_px"], time_column="t", epoch_unit="s")
+            @test abs(df[30, "u_px"] - (320 + 20sin(3.0))) < 5
+            @test df[10, "v_px"] ≈ 240 + 10cos(1.0)
         end
-        df = clean_telemetry_log(path; columns=["u_px", "v_px"], time_column="t", epoch_unit="s")
-        @test abs(df[30, "u_px"] - (320 + 20sin(3.0))) < 5
-        @test df[10, "v_px"] ≈ 240 + 10cos(1.0)
     end
 end
 

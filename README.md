@@ -99,7 +99,7 @@ model's one-step prediction from the last cleaned estimate and the applied
 input (innovation gating). Outliers are replaced by the prediction. A burst
 longer than `max_consecutive` is accepted as a real change, so the filter
 cannot lock onto a stale state. With 3 % spikes per channel and a wind gust,
-over 8 seeds:
+over 8 seeds (Julia 1.13; other versions draw different random streams):
 
 ```
 raw           goal error per seed [m]: 13.80 0.39 1.28 0.40 0.33 0.33 12.89 0.49   verified-safe ticks: 88 %
@@ -155,6 +155,10 @@ front-right, rear-left, front-left, rear-right.
 * Static target with known world position (as in PAMPC). A moving target
   needs its predicted trajectory in the cost.
 * Single target point, no occlusion modelling (cf. PA-MPPI).
+* Without a model prediction, `HampelFilter` extrapolates a line through the
+  last few accepted samples. On signals whose curvature per sample is as large
+  as the noise it raises false alarms on about 1 % of samples, replacing them
+  with values up to ~15σ off. Pass a model prediction where you have one.
 * Soft FOV barrier. Hard satisfaction is checked by `verify_trajectory`, not
   enforced by the solver.
 
